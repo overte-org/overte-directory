@@ -42,6 +42,8 @@
             pgPW = "app";
             pgDB = "app";
 
+            psqlPkg = pkgs.postgresql;
+
             pcWrapped =
               (inputs.wrappers.wrapperModules.process-compose.apply {
                 inherit pkgs;
@@ -54,10 +56,40 @@
                   environment = [
                     "PGHOST=\${PGHOST:-}"
                   ];
+                  log_location = "./.devState/pc.global.log";
 
                   processes = {
                     adminer = {
-                      command = "exec ${lib.getExe pkgs.php} -S 127.0.0.1:8100 -t ${pkgs.adminer} ${pkgs.adminer}/adminer.php";
+                      command = "exec ${lib.getExe pkgs.php} -S 127.0.0.1:8100 -t ${pkgs.adminer} ${
+                        pkgs.writeTextFile {
+                          name = "adminer-extended.php";
+                          text = /* php */ ''
+                            <?php
+                            if (!isset($_GET["username"]) && !$_POST) {
+                              // Fake login attempt
+                              $_POST["auth"] = [
+                                "driver" => "pgsql",
+                                "server" => "",
+                                "username" => '${pgUser}',
+                                "password" => '${pgPW}',
+                                "db" => '${pgDB}',
+                              ];
+                            }
+
+                            function adminer_object() {
+                              class AdminerSoftware extends Adminer\Adminer {
+                                function name() { return 'Overte-Directory'; }
+                                function verifyLoginToken() { return false; }
+                                function credentials() { return array(getenv('PGHOST'), '${pgUser}', '${pgPW}'); }
+                                function login($login, $password) { return true; }
+                              }
+                              return new AdminerSoftware;
+                            }
+
+                            include "${pkgs.adminer}/adminer.php";
+                          '';
+                        }
+                      }";
                       depends_on.postgres.condition = "process_healthy";
                     };
 
@@ -68,7 +100,7 @@
                         command = pkgs.writeShellApplication {
                           name = "postgress-process";
                           runtimeInputs = [
-                            pkgs.postgresql
+                            psqlPkg
                           ];
                           text = ''
                             PGDATA="${PGDATA}"
@@ -89,7 +121,7 @@
                               echo "Database missing, regenerating"
                               echo ""
 
-                              mkdir -p "$PGDATA"
+                              mkdir -p "$PGDATA" "$PGHOST"
                               initdb --locale=C --encoding=UTF8
 
                               copyConfig
@@ -110,7 +142,7 @@
                         check = pkgs.writeShellApplication {
                           name = "postgres-check";
                           runtimeInputs = [
-                            pkgs.postgresql
+                            psqlPkg
                           ];
                           text = ''
                             PGDATA="${PGDATA}"
@@ -206,6 +238,7 @@
               packages = [
                 pcWrapped
                 pkgs.sqlx-cli
+                psqlPkg
               ];
               inputsFrom = [ self'.packages.overte-directory ];
 
@@ -214,7 +247,14 @@
                 mkdir -p "$PGHOST"
                 export DATABASE_URL="postgresql://${pgUser}:${pgPW}@$(${lib.getExe pkgs.python311} -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe='''))" "$PGHOST")/${pgDB}"
 
-                echo "Adminer url: http://127.0.0.1:8100/?pgsql=$(${lib.getExe pkgs.python311} -c "import urllib.parse, sys; print(urllib.parse.quote(sys.argv[1], safe='''))" "$PGHOST")&username=${pgUser}&db=${pgDB}"
+                echo "Adminer url: http://127.0.0.1:8100/"
+
+                backupDB() {
+                  mkdir -p ${devState}/postgres/backups
+                  last="${devState}/postgres/backups/$(date +%Y%m%d%H%M%S).sql"
+                  pg_dump -U ${pgUser} -d ${pgDB} -f "$last"
+                  ln -sf "$last" ${devState}/postgres/backups/last.sql
+                }
               '';
             };
           };
